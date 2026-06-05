@@ -1,0 +1,398 @@
+// ==UserScript==
+// @name         TikTok Legal Report Automation - v24.3 Stable (Dual API Supported)
+// @namespace    http://tampermonkey.net/
+// @version      24.3
+// @description  Hỗ trợ quét đa luồng nhiều API MockAPI, tự động ghi nhớ và trả kết quả về đúng nguồn, SPA Fix, gửi ảnh minh chứng.
+// @author       Huân
+// @match        *://*.tiktok.com/*
+// @grant        GM_xmlhttpRequest
+// @run-at       document-start
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // Thao tác ẩn danh chống quét bot
+    try {
+        Object.defineProperty(navigator, 'webdriver', { get: () => false });
+        Object.defineProperty(navigator, 'languages', { get: () => ['vi-VN', 'vi', 'en-US', 'en', 'ja-JP'] });
+        Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
+        window.chrome = { runtime: {} };
+    } catch(e) {}
+
+    // DANH SÁCH API MỚI - Hệ thống sẽ quét qua từng API
+    const API_URLS = [
+        "https://6a21a451b1d0aaf32b4fcc6e.mockapi.io/1",
+        "https://6a21a451b1d0aaf32b4fcc6e.mockapi.io/2"
+    ];
+    
+    const EMAIL_LIEN_HE = "anbatocom123458@gmail.com"; 
+    const THAN_CHU_NB = `確認および調査の結果、本アカウントを実際に使用している人物は13歳未満でありながら、登録時に年齢を虚偽申告している十分な根拠があります。これは、TikTokの利用規約およびコミュニティガイドラインに明確に違反する行為です。`;
+    const ANH_HOAN_THANH = ""; // Thay link ảnh thực tế của bạn vào đây
+
+    let activeJob = null;
+    let isRunning = false;             
+    let processedJobIds = new Set();   
+    let isAutoMode = localStorage.getItem('wio_auto_mode') === 'true';
+    let forceSubmitTriggered = false;
+
+    // Kiểm tra URL động thay vì kiểm tra một lần lúc tải trang
+    const checkIsMainPage = () => window.location.href.includes('/legal/report/feedback');
+
+    // --- CƠ CHẾ KHỞI TẠO VÀ TỰ ĐỘNG KHÔI PHỤC MENU (ANTI-SPA TIKTOK) ---
+    function initMenuUI() {
+        if (!checkIsMainPage()) return;
+        if (!document.body) return; // Chờ cho đến khi body thực sự tồn tại
+        
+        // Nếu menu đã tồn tại rồi thì không tạo trùng lặp
+        if (document.getElementById('wio-auto-menu')) return;
+
+        const menu = document.createElement('div');
+        menu.id = "wio-auto-menu";
+        menu.style = `
+            position: fixed; top: 15px; left: 5%; right: 5%; z-index: 99999999;
+            background: #ffffff; border: 2px solid #007aff;
+            padding: 14px; border-radius: 14px; box-shadow: 0 12px 40px rgba(0,0,0,0.4);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        `;
+        
+        menu.innerHTML = `
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                <div style="font-size: 14px; font-weight: 900; color: #1c1c1e; letter-spacing: 0.5px;">WIO SYSTEM v24.3</div>
+                <div id="auto-indicator" style="font-size: 10px; font-weight: bold; color: #fff; padding: 3px 8px; border-radius: 20px; text-transform: uppercase;">ĐANG TẢI...</div>
+            </div>
+            <div style="font-size: 12px; margin-bottom: 8px; color: #3a3a3c;">
+                Hệ thống: <span id="job-count" style="font-weight: bold; color: #ff3b30;">Đang quét đa API...</span>
+            </div>
+            <div style="font-size: 11px; margin-bottom: 12px; padding: 10px; background: #f2f2f7; border-radius: 8px; color: #48484a; max-height: 65px; overflow-y: auto; font-weight: 500; line-height: 1.4;" id="job-status">
+                Đang kết nối luồng API hệ thống...
+            </div>
+            <div style="display: flex; gap: 8px; margin-bottom: 8px;">
+                <button id="btn-start-automation" style="
+                    flex: 1; background: #007aff; color: #fff; border: none;
+                    padding: 11px; border-radius: 8px; font-size: 12px; cursor: pointer; font-weight: bold; transition: background 0.2s;
+                ">Làm 1 Đơn</button>
+                <button id="btn-toggle-auto" style="
+                    flex: 1; color: #fff; border: none; padding: 11px; border-radius: 8px; font-size: 12px; cursor: pointer; font-weight: bold; transition: background 0.2s;
+                ">Đang tải...</button>
+            </div>
+            <button id="btn-force-complete" style="
+                width: 100%; background: #ff9500; color: #fff; border: none; display: none;
+                padding: 11px; border-radius: 8px; font-size: 12px; cursor: pointer; font-weight: bold;
+                box-shadow: 0 4px 12px rgba(255,149,0,0.3);
+            ">[🔸] Bấm Để Xong Luôn</button>
+        `;
+        
+        document.body.appendChild(menu);
+
+        // Gắn sự kiện trực tiếp ngay khi vừa ép phần tử vào DOM
+        document.getElementById('btn-start-automation').addEventListener('click', startAutomation);
+        document.getElementById('btn-toggle-auto').addEventListener('click', () => {
+            isAutoMode = !isAutoMode;
+            localStorage.setItem('wio_auto_mode', isAutoMode); 
+            updateAutoUI();
+            if (isAutoMode) fetchJobs(); 
+        });
+        document.getElementById('btn-force-complete').addEventListener('click', () => {
+            forceSubmitTriggered = true;
+            const statusEl = document.getElementById('job-status');
+            if (statusEl) statusEl.innerText = "🔸 Kích hoạt ép xong đơn ngay lập tức...";
+        });
+
+        updateAutoUI();
+    }
+
+    function updateAutoUI() {
+        if (!checkIsMainPage()) return;
+        const btn = document.getElementById('btn-toggle-auto');
+        const indicator = document.getElementById('auto-indicator');
+        const statusEl = document.getElementById('job-status');
+        if (!btn || !indicator) return;
+
+        if (isAutoMode) {
+            btn.style.background = "#ff3b30"; btn.innerText = "Tắt Auto";
+            indicator.style.background = "#34c759"; indicator.innerText = "AUTO ON";
+            if (statusEl && !isRunning) statusEl.innerText = "Hệ thống đang chạy chế độ Tự Động...";
+        } else {
+            btn.style.background = "#34c759"; btn.innerText = "Bật Auto";
+            indicator.style.background = "#8e8e93"; indicator.innerText = "AUTO OFF";
+            if (statusEl && !isRunning) statusEl.innerText = "Đã tắt Auto.";
+        }
+    }
+
+    // --- CÁC HÀM TIỆN ÍCH GIỮ NGUYÊN HOẠT ĐỘNG CHUẨN XÁC ---
+    function encodeBase64(obj) { return btoa(encodeURIComponent(JSON.stringify(obj)).replace(/%([0-9A-F]{2})/g, (match, p1) => String.fromCharCode('0x' + p1))); }
+    function decodeBase64(str) { try { return JSON.parse(decodeURIComponent(atob(str).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''))); } catch (e) { return null; } }
+    function cleanString(str) { if (!str) return ""; return String(str).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim(); }
+    function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+    function setNativeValue(element, value) {
+        if (!element) return;
+        const valueSetter = Object.getOwnPropertyDescriptor(element, 'value')?.set;
+        const prototype = Object.getPrototypeOf(element);
+        const prototypeValueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+        if (prototypeValueSetter && valueSetter !== prototypeValueSetter) prototypeValueSetter.call(element, value);
+        else if (valueSetter) valueSetter.call(element, value);
+        else element.value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true })); element.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function clickAtElementCenter(element) {
+        if (!element) return;
+        try {
+            const rect = element.getBoundingClientRect();
+            const clientX = rect.left + rect.width / 2;
+            const clientY = rect.top + rect.height / 2;
+            const eventProps = { bubbles: true, cancelable: true, view: window, clientX: clientX, clientY: clientY, screenX: clientX, screenY: clientY, isPrimary: true };
+            element.dispatchEvent(new PointerEvent('pointerdown', eventProps));
+            element.dispatchEvent(new MouseEvent('mousedown', eventProps));
+            element.dispatchEvent(new PointerEvent('pointerup', eventProps));
+            element.dispatchEvent(new MouseEvent('mouseup', eventProps));
+            element.dispatchEvent(new MouseEvent('click', eventProps));
+        } catch(e) { element.click(); }
+    }
+
+    // --- ĐOẠN ĐÃ CẬP NHẬT GỬI ẢNH PHẢN HỒI ---
+    async function reportSuccessToAPI() {
+        if (!activeJob) return;
+        const statusEl = document.getElementById('job-status');
+        if (statusEl) statusEl.innerText = `🚀 Đang đồng bộ kết quả lên API đơn #${activeJob.id}...`;
+        
+        try {
+            let ord = activeJob.rawPayload;
+            ord.status = "Thành công";
+            
+            const feedbackText = `đơn hàng đã được xử lý vui lòng đợi từ 24-48 giờ\nMinh chứng: ${ANH_HOAN_THANH}`;
+            ord.replyText = feedbackText;
+            ord.feedback = feedbackText;
+            ord.responseText = feedbackText;
+            
+            ord.image = ANH_HOAN_THANH;
+            ord.screenshot = ANH_HOAN_THANH;
+            ord.proof = ANH_HOAN_THANH;
+            ord.replyImage = ANH_HOAN_THANH;
+            ord.image_proof = ANH_HOAN_THANH;
+
+            const payload = { data: encodeBase64(ord) };
+            
+            // Sử dụng chính xác API gốc đã bắt được đơn hàng này để cập nhật (PUT)
+            const putResponse = await fetch(`${activeJob.sourceApi}/${activeJob.id}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            if (putResponse.ok) {
+                if (statusEl) {
+                    statusEl.innerText = "✅ Đã cập nhật API Thành công kèm ảnh!";
+                    statusEl.style.background = "#34c759";
+                    statusEl.style.color = "#fff";
+                }
+                setTimeout(() => {
+                    isRunning = false;
+                    window.location.reload();
+                }, 1000);
+            } else {
+                if (statusEl) statusEl.innerText = "❌ Lỗi PUT lên API.";
+                isRunning = false;
+            }
+        } catch(e) {
+            if (statusEl) statusEl.innerText = "❌ Lỗi đường truyền mạng API.";
+            isRunning = false;
+        }
+    }
+
+    async function start100SecondsCountdown() {
+        forceSubmitTriggered = false;
+        const forceBtn = document.getElementById('btn-force-complete');
+        const statusEl = document.getElementById('job-status');
+        if (forceBtn) forceBtn.style.display = "block";
+
+        for (let timeLeft = 100; timeLeft > 0; timeLeft--) {
+            if (forceSubmitTriggered) break;
+            if (statusEl) {
+                statusEl.innerText = `⏳ Đã bấm Gửi! Đang đợi phản hồi hệ thống (${timeLeft}s)...`;
+                statusEl.style.background = "#fff3cd";
+                statusEl.style.color = "#856404";
+            }
+            await delay(1000);
+        }
+
+        if (forceBtn) forceBtn.style.display = "none";
+        if (statusEl) {
+            statusEl.style.background = "#f2f2f7";
+            statusEl.style.color = "#48484a";
+        }
+        await reportSuccessToAPI();
+    }
+
+    // --- CẬP NHẬT QUÉT ĐA API (DUAL POLLING) ---
+    async function fetchJobs() {
+        if (isRunning || !checkIsMainPage()) return; 
+        
+        try {
+            const jobCountEl = document.getElementById('job-count');
+            const statusEl = document.getElementById('job-status');
+            
+            let countTotal = 0;
+            let foundActiveJob = null;
+
+            // Lặp qua tất cả các API bạn đã cung cấp
+            for (let apiUrl of API_URLS) {
+                if (foundActiveJob) break; // Thoát vòng lặp nếu đã chốt được 1 đơn hàng để làm
+                
+                try {
+                    const response = await fetch(apiUrl);
+                    const data = await response.json();
+
+                    if (Array.isArray(data) && data.length > 0) {
+                        countTotal += data.length; // Cộng dồn số lượng tổng các đơn
+                        
+                        for (let item of data) {
+                            if (item.data) {
+                                let ord = decodeBase64(item.data);
+                                if (ord) {
+                                    let currentStatus = cleanString(ord.status || "");
+                                    if ((currentStatus.includes("quet") || currentStatus.includes("xu ly") || currentStatus.includes("phan tich") || currentStatus.includes("processing")) && !processedJobIds.has(item.id)) {
+                                        let targetAccount = ord.target || ord.tiktokAccount || "";
+                                        if (targetAccount) {
+                                            // Lưu lại nguồn API (sourceApi) để tí nữa PUT ngược về đúng nơi
+                                            foundActiveJob = { id: item.id, username: targetAccount, rawPayload: ord, sourceApi: apiUrl };
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch(err) {
+                    console.log(`Lỗi khi quét API: ${apiUrl}`);
+                }
+            }
+
+            if (foundActiveJob) {
+                activeJob = foundActiveJob;
+                let cleanUsername = activeJob.username.startsWith('@') ? activeJob.username : `@${activeJob.username}`;
+                if (jobCountEl) jobCountEl.innerHTML = `${countTotal} <span style="color:#007aff; font-weight:bold;">(${cleanUsername})</span>`;
+                
+                if (isAutoMode && !isRunning) {
+                    if (statusEl) statusEl.innerText = `[Auto] Bắt đơn hàng: ${cleanUsername}`;
+                    startAutomation();
+                } else if (!isRunning) {
+                    if (statusEl) statusEl.innerText = `Sẵn sàng làm: ${cleanUsername}`;
+                }
+            } else {
+                activeJob = null;
+                if (jobCountEl) jobCountEl.innerText = `${countTotal} Live 🟢`;
+                if (!isRunning && statusEl) statusEl.innerText = "Đang quét ngầm tìm đơn mới từ các API...";
+            }
+        } catch (error) {
+            const statusEl = document.getElementById('job-status');
+            if (!isRunning && statusEl) statusEl.innerText = "Đang đồng bộ lại API...";
+        }
+    }
+
+    async function triggerDropdownSelection(index, optionText) {
+        const customDropdowns = document.querySelectorAll('[class*="select"], [role="combobox"], .tiktok-select, div[data-tt="select"], [class*="Dropdown"]');
+        if (customDropdowns.length > index) {
+            clickAtElementCenter(customDropdowns[index]);
+            await delay(1000); 
+            const items = document.querySelectorAll('div, li, span, option, p');
+            for (let item of items) {
+                if (cleanString(item.textContent) === cleanString(optionText)) {
+                    clickAtElementCenter(item); 
+                    await delay(1000); 
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    async function startAutomation() {
+        if (!activeJob || isRunning) return;
+        isRunning = true;
+        processedJobIds.add(activeJob.id); 
+
+        let cleanUsername = activeJob.username.startsWith('@') ? activeJob.username : `@${activeJob.username}`;
+        const statusEl = document.getElementById('job-status');
+
+        if (statusEl) statusEl.innerText = "Đang chọn chủ đề...";
+        await triggerDropdownSelection(0, "Báo cáo người dùng chưa đủ tuổi");
+
+        if (statusEl) statusEl.innerText = "Đang chọn danh mục...";
+        await triggerDropdownSelection(1, "Tôi là phụ huynh hoặc người giám hộ hợp pháp");
+
+        if (statusEl) statusEl.innerText = "Đợi form bung ra...";
+        await delay(1500); 
+
+        if (statusEl) statusEl.innerText = "Đang gán dữ liệu...";
+        const rawInputs = document.querySelectorAll('input[type="text"], input:not([type])');
+        const visibleInputs = Array.from(rawInputs).filter(el => el.offsetWidth > 0 && el.offsetHeight > 0 && !el.disabled);
+
+        if (visibleInputs.length >= 3) {
+            setNativeValue(visibleInputs[0], cleanUsername); await delay(300);
+            setNativeValue(visibleInputs[1], EMAIL_LIEN_HE); await delay(300);
+            setNativeValue(visibleInputs[2], cleanUsername); await delay(300);
+        } else if (rawInputs.length >= 3) {
+            setNativeValue(rawInputs[0], cleanUsername);
+            setNativeValue(rawInputs[1], EMAIL_LIEN_HE);
+            setNativeValue(rawInputs[2], cleanUsername);
+        }
+
+        const textarea = document.querySelector('textarea');
+        if (textarea) setNativeValue(textarea, THAN_CHU_NB); 
+
+        if (statusEl) statusEl.innerText = "Đang tích chọn 2 ô cam kết...";
+        const termsText = ["Theo khả năng và hiểu biết", "Khi gửi, tôi thừa nhận"];
+        termsText.forEach(text => {
+            const xpath = `//*[contains(text(), '${text}')]`;
+            const matchingNodes = document.evaluate(xpath, document, null, XPathResult.UNORDERED_NODE_SNAPSHOT_TYPE, null);
+            for (let i = 0; i < matchingNodes.snapshotLength; i++) {
+                let node = matchingNodes.snapshotItem(i);
+                clickAtElementCenter(node);
+                let p = node.parentElement;
+                if(p) { clickAtElementCenter(p); p = p.parentElement; }
+                if(p) { clickAtElementCenter(p); p = p.parentElement; }
+                if(p) { clickAtElementCenter(p); }
+            }
+        });
+
+        document.querySelectorAll('[role="checkbox"], [class*="checkbox"], .tiktok-checkbox, input[type="checkbox"]').forEach(cb => {
+            cb.checked = true;
+            try { cb.setAttribute('aria-checked', 'true'); } catch(e){}
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+            clickAtElementCenter(cb);
+        });
+
+        if (statusEl) statusEl.innerText = "Đang tiến hành gửi biểu mẫu...";
+        await delay(1500); 
+
+        let submitBtn = null;
+        const buttons = document.querySelectorAll('button, div[role="button"], [type="submit"], .tiktok-btn-submit');
+        for (let btn of buttons) {
+            if (cleanString(btn.textContent).includes("gui") || btn.textContent.trim() === "Gửi") {
+                submitBtn = btn;
+                break;
+            }
+        }
+
+        if (submitBtn) {
+            submitBtn.removeAttribute('disabled');
+            submitBtn.disabled = false;
+            submitBtn.style.pointerEvents = 'auto';
+            submitBtn.style.opacity = '1';
+            submitBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+            await delay(600);
+            clickAtElementCenter(submitBtn);
+            start100SecondsCountdown();
+        } else {
+            if (statusEl) statusEl.innerText = "Hãy tự bấm tay vào nút Gửi màu đỏ!";
+            start100SecondsCountdown();
+        }
+    }
+
+    // --- BỘ ĐIỀU KHIỂN ĐA LUỒNG LIÊN TỤC (TỰ KHÔI PHỤC KHI LỖI) ---
+    setInterval(initMenuUI, 1000);
+    setInterval(fetchJobs, 3500);
+})();
